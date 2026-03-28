@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
-    <title>Мафия Online — полная версия</title>
+    <title>Мафия Online — VK Mini App</title>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; user-select: none; -webkit-tap-highlight-color: transparent; }
         body { font-family: 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont, 'Roboto', sans-serif; background: linear-gradient(135deg, #0b1120 0%, #1e2a3a 100%); min-height: 100vh; color: #e2e8f0; }
@@ -45,6 +45,8 @@
         @keyframes fadeIn { from { opacity: 0; transform: scale(0.95); } to { opacity: 1; transform: scale(1); } }
         @keyframes pulse { 0% { transform: scale(1); } 50% { transform: scale(1.05); } 100% { transform: scale(1); } }
         @media (max-width: 640px) { .container { padding: 16px; } .players-grid { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); } .video-player { width: 120px; height: 90px; } }
+        .avatar-option { display: inline-block; font-size: 2rem; margin: 8px; cursor: pointer; padding: 8px; border-radius: 50%; background: #2d3748; width: 60px; text-align: center; transition: 0.1s; }
+        .avatar-option.selected { background: #667eea; transform: scale(1.1); }
     </style>
     <script src="https://vk.com/js/api/openapi.js?169"></script>
 </head>
@@ -138,7 +140,7 @@
 
 <script>
     // --------------------------------------------------------------
-    // 1. Глобальные переменные + VK КЛЮЧИ
+    // 1. Глобальные переменные
     // --------------------------------------------------------------
     let currentUser = null;
     let vkUserId = null;
@@ -151,79 +153,112 @@
     let localStream = null;
     let isMicEnabled = true;
     let isCamEnabled = true;
-
-    const VK_APP_ID = 1;            // замените на реальный ID приложения
-    const VK_SECURE_KEY = "1NP5mwuEmRUF6FK9iPbI";
-    const VK_SERVICE_KEY = "0b5206640b5206640b5206641f086d909b00b520b52066462ed9384d9ff43198e8da4d3";
-    const STORED_PROC_NAME = "mafia_profile";
+    let vkBridgeReady = false;
 
     // --------------------------------------------------------------
-    // 2. VK интеграция (execute)
+    // 2. Инициализация VK Bridge
     // --------------------------------------------------------------
-    function isVKWebView() { return !!(window.VKWebAppGetAuthToken && window.VKWebAppCallMethod); }
+    async function initVK() {
+        return new Promise((resolve) => {
+            if (!window.VKWebAppInit) {
+                console.log('VK Bridge не обнаружен, работаем локально');
+                document.getElementById('statusBar').innerText = '💻 Локальный режим';
+                resolve(false);
+                return;
+            }
+            VKWebAppInit()
+                .then((data) => {
+                    console.log('VK Bridge инициализирован', data);
+                    vkBridgeReady = true;
+                    document.getElementById('statusBar').innerText = '🟢 VK Mini App';
+                    resolve(true);
+                })
+                .catch((err) => {
+                    console.error('Ошибка VKWebAppInit', err);
+                    document.getElementById('statusBar').innerText = '⚠️ Ошибка VK';
+                    resolve(false);
+                });
+        });
+    }
 
-    async function callVKProcedure(action, extra = {}) {
-        if (!vkUserId || !isVKWebView()) return null;
+    // Утилита для вызова методов VK Bridge
+    async function callVKBridge(method, params = {}) {
+        if (!vkBridgeReady || !window[method]) {
+            console.warn(`VK Bridge метод ${method} недоступен`);
+            return null;
+        }
         try {
-            const res = await VKWebAppCallMethod('execute', {
-                name: STORED_PROC_NAME,
-                action: action,
-                user_id: vkUserId,
-                ...extra
-            });
-            return (res && res.ok) ? res : null;
+            const result = await window[method](params);
+            return result;
         } catch (e) {
-            console.error("VK execute error", e);
+            console.error(`Ошибка вызова ${method}`, e);
             return null;
         }
     }
 
-    async function loadProfileFromVK() {
-        const data = await callVKProcedure('load');
-        return data?.profile ? JSON.parse(data.profile) : null;
-    }
-    async function saveProfileToVK(profile) {
-        return await callVKProcedure('save', { profile: JSON.stringify(profile) });
-    }
-    async function getVKUserData() {
-        const data = await callVKProcedure('get_user');
-        return data?.user || null;
+    async function getVKUser() {
+        if (!vkBridgeReady) return null;
+        const data = await callVKBridge('VKWebAppGetUserInfo');
+        if (data && data.id) {
+            vkUserId = data.id;
+            return {
+                id: data.id,
+                first_name: data.first_name,
+                last_name: data.last_name,
+                photo: data.photo_200
+            };
+        }
+        return null;
     }
 
-    async function initUser() {
-        if (isVKWebView()) {
-            try {
-                const auth = await VKWebAppGetAuthToken({ app_id: VK_APP_ID, scope: '' });
-                vkUserId = auth.user_id;
-                let profile = await loadProfileFromVK();
-                if (profile) {
-                    currentUser = profile;
-                } else {
-                    const vkInfo = await getVKUserData();
-                    if (vkInfo) {
-                        currentUser = {
-                            nickname: `${vkInfo.first_name} ${vkInfo.last_name}`,
-                            avatar: '😊',
-                            avatarUrl: vkInfo.photo_max,
-                            level: 1, xp: 0, wins: 0, games: 0, difficulty: 'medium', vk_id: vkUserId
-                        };
-                        await saveProfileToVK(currentUser);
-                    }
-                }
-            } catch(e) { console.warn("VK не авторизован", e); }
+    // --------------------------------------------------------------
+    // 3. Управление профилем
+    // --------------------------------------------------------------
+    async function loadProfile() {
+        // Сначала пробуем загрузить из localStorage
+        const saved = localStorage.getItem('mafiaUser');
+        if (saved) {
+            currentUser = JSON.parse(saved);
         }
+        // Если есть VK и пользователь не привязан, получаем данные
+        if (vkBridgeReady && !currentUser?.vk_id) {
+            const vkUser = await getVKUser();
+            if (vkUser) {
+                currentUser = {
+                    nickname: `${vkUser.first_name} ${vkUser.last_name}`,
+                    avatar: '😊',
+                    avatarUrl: vkUser.photo,
+                    level: 1,
+                    xp: 0,
+                    wins: 0,
+                    games: 0,
+                    difficulty: 'medium',
+                    vk_id: vkUser.id
+                };
+                await saveProfile();
+            }
+        }
+        // Если всё ещё нет пользователя — создаём гостя
         if (!currentUser) {
-            const local = localStorage.getItem('mafiaUser');
-            if (local) currentUser = JSON.parse(local);
-            else currentUser = { nickname: 'Гость', avatar: '😊', level:1, xp:0, wins:0, games:0, difficulty:'medium' };
+            currentUser = {
+                nickname: 'Гость',
+                avatar: '😊',
+                level: 1,
+                xp: 0,
+                wins: 0,
+                games: 0,
+                difficulty: 'medium'
+            };
+            await saveProfile();
         }
         updateProfileUI();
-        await saveProfileToStorage();
     }
 
-    async function saveProfileToStorage() {
-        if (isVKWebView() && vkUserId) await saveProfileToVK(currentUser);
-        else localStorage.setItem('mafiaUser', JSON.stringify(currentUser));
+    async function saveProfile() {
+        localStorage.setItem('mafiaUser', JSON.stringify(currentUser));
+        if (vkBridgeReady && currentUser.vk_id) {
+            // Здесь можно синхронизировать с VK Storage, если нужно
+        }
     }
 
     function updateProfileUI() {
@@ -234,7 +269,9 @@
             avatarDiv.style.backgroundImage = `url('${currentUser.avatarUrl}')`;
             avatarDiv.style.backgroundSize = 'cover';
             avatarDiv.innerText = '';
-        } else avatarDiv.innerText = currentUser.avatar || '😊';
+        } else {
+            avatarDiv.innerText = currentUser.avatar || '😊';
+        }
         const progress = (currentUser.xp / (currentUser.level * 100)) * 100;
         document.getElementById('menuProgress').style.width = `${progress}%`;
         document.getElementById('menuWins').innerText = currentUser.wins;
@@ -243,7 +280,7 @@
     }
 
     // --------------------------------------------------------------
-    // 3. Медиа (видео и аудио)
+    // 4. Медиа (видео и аудио)
     // --------------------------------------------------------------
     async function initMedia() {
         try {
@@ -291,6 +328,7 @@
             document.getElementById('toggleMicBtn').innerHTML = isMicEnabled ? '🎤 Микрофон (вкл)' : '🎤 Микрофон (выкл)';
         }
     }
+
     function toggleCamera() {
         if (!localStream) return;
         const videoTracks = localStream.getVideoTracks();
@@ -319,7 +357,7 @@
     }
 
     // --------------------------------------------------------------
-    // 4. Игровая логика (роли: мафия, маньяк, доктор, комиссар)
+    // 5. Игровая логика (роли: мафия, маньяк, доктор, комиссар)
     // --------------------------------------------------------------
     const PHASES = ['night_mafia', 'night_maniac', 'night_doctor', 'night_commissar', 'day', 'voting'];
 
@@ -338,6 +376,7 @@
         players.forEach((p, idx) => {
             p.role = roles[idx];
             p.alive = true;
+            p.id = p.id || `p${Date.now()}_${idx}`;
         });
         return players;
     }
@@ -494,9 +533,9 @@
                 currentUser.wins++; currentUser.xp += 50; currentUser.games++;
                 const xpNeeded = currentUser.level * 100;
                 while (currentUser.xp >= xpNeeded) { currentUser.level++; currentUser.xp -= xpNeeded; addChatMessage('Система', `Вы достигли ${currentUser.level} уровня!`); }
-                await saveProfileToStorage(); updateProfileUI();
+                await saveProfile(); updateProfileUI();
             } else {
-                currentUser.games++; currentUser.xp += 20; await saveProfileToStorage(); updateProfileUI();
+                currentUser.games++; currentUser.xp += 20; await saveProfile(); updateProfileUI();
             }
         }
         alert(`Игра окончена! Победила ${winner === 'evil' ? 'МАФИЯ и МАНЬЯК' : 'МИРНЫЕ ЖИТЕЛИ'}.`);
@@ -587,7 +626,7 @@
     }
 
     // --------------------------------------------------------------
-    // 5. Лобби
+    // 6. Лобби
     // --------------------------------------------------------------
     function createLobby() {
         lobbyPlayers = [];
@@ -618,7 +657,7 @@
     }
 
     // --------------------------------------------------------------
-    // 6. Вспомогательные UI
+    // 7. Вспомогательные UI
     // --------------------------------------------------------------
     function showMessage(text, isError = false) {
         const div = document.createElement('div');
@@ -640,7 +679,7 @@
     function showScreen(id) { document.querySelectorAll('.screen').forEach(s => s.classList.remove('active')); document.getElementById(id).classList.add('active'); }
 
     // --------------------------------------------------------------
-    // 7. Обработчики событий
+    // 8. Обработчики событий
     // --------------------------------------------------------------
     document.getElementById('createGameBtn').onclick = () => createLobby();
     document.getElementById('joinGameBtn').onclick = () => { const code = prompt("Введите код игры:"); if(code) alert(`Подключение к игре ${code} (демо)`); };
@@ -651,13 +690,13 @@
         const selected = document.querySelector('.avatar-option.selected');
         if (selected) currentUser.avatar = selected.getAttribute('data-avatar');
         currentUser.difficulty = document.getElementById('difficultySelect').value;
-        await saveProfileToStorage(); updateProfileUI(); showMessage('Профиль сохранён'); showScreen('menuScreen');
+        await saveProfile(); updateProfileUI(); showMessage('Профиль сохранён'); showScreen('menuScreen');
     };
-    document.getElementById('vkAuthBtn').onclick = async () => { if (!isVKWebView()) alert('Запустите внутри VK'); else { await initUser(); showMessage('VK привязан'); showScreen('menuScreen'); } };
+    document.getElementById('vkAuthBtn').onclick = async () => { if (!vkBridgeReady) alert('VK Bridge не инициализирован'); else { await getVKUser(); await loadProfile(); showMessage('VK привязан'); showScreen('menuScreen'); } };
     document.getElementById('lobbyBackBtn').onclick = () => showScreen('menuScreen');
     document.getElementById('readyBtn').onclick = () => { const player = lobbyPlayers.find(p => p.name === currentUser.nickname); if(player) player.isReady = true; updateLobbyUI(); };
     document.getElementById('startGameBtn').onclick = startGame;
-    document.getElementById('inviteVkBtn').onclick = () => { if(isVKWebView()) VKWebAppShowInviteBox({}); else alert('Скопируйте ссылку и поделитесь'); };
+    document.getElementById('inviteVkBtn').onclick = () => { if(vkBridgeReady) callVKBridge('VKWebAppShowInviteBox'); else alert('Скопируйте ссылку и поделитесь'); };
     document.getElementById('skipPhaseBtn').onclick = () => { if(gameInterval) clearInterval(gameInterval); nextPhase(); };
     document.getElementById('voteBtn').onclick = () => {
         if (currentPhase !== 'voting') { showMessage('Сейчас не время голосовать'); return; }
@@ -695,12 +734,12 @@
     document.querySelectorAll('.avatar-option').forEach(el => el.onclick = () => { document.querySelectorAll('.avatar-option').forEach(e => e.classList.remove('selected')); el.classList.add('selected'); });
 
     // --------------------------------------------------------------
-    // 8. Инициализация (быстрая)
+    // 9. Инициализация
     // --------------------------------------------------------------
     (async () => {
-        await initUser();
+        await initVK();
+        await loadProfile();
         showScreen('menuScreen');
-        document.getElementById('statusBar').innerText = isVKWebView() ? (vkUserId ? '🟢 VK' : '⚠️ VK (не авторизован)') : '💻 Локальный';
     })();
 </script>
 </body>
